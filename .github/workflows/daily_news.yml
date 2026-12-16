@@ -1,10 +1,20 @@
 name: 毎朝ニュース送信
 
 on:
+  # GitHub の定期実行は混雑時に数時間〜半日遅れることがある（2026年11月以降は
+  # 毎日3〜18時間遅れていた）。本命は外部サービス（cron-job.org）から 6:47 に
+  # workflow_dispatch を叩く方式で、以下の schedule は保険として残す。
+  # どの起動経路でも「その日（JST）に配信済みなら何もしない」ので二重送信しない。
   schedule:
-    # UTC 21:47 = 日本時間 6:47。毎時0分は混雑して大きく遅れやすいので避ける
-    - cron: "47 21 * * *"
+    - cron: "47 21 * * *"   # JST 6:47
+    - cron: "37 22 * * *"   # JST 7:37
+    - cron: "27 23 * * *"   # JST 8:27
   workflow_dispatch:
+    inputs:
+      force:
+        description: "配信済みの日でも送信する（テスト用）"
+        type: boolean
+        default: false
 
 # 配信履歴（sent_history.json）をリポジトリに書き戻すための権限
 permissions:
@@ -24,25 +34,52 @@ jobs:
       - name: リポジトリをチェックアウト
         uses: actions/checkout@v4
 
+      - name: 今日の配信が必要か判定
+        id: gate
+        env:
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force }}
+        run: |
+          today=$(TZ=Asia/Tokyo date +%F)
+          hour=$(TZ=Asia/Tokyo date +%-H)
+          last=$(cat last_delivery.txt 2>/dev/null || echo none)
+          echo "JST ${today} ${hour}時 / 前回配信日 ${last} / force=${FORCE}"
+          if [ "${FORCE}" = "true" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          elif [ "${last}" = "${today}" ]; then
+            echo "今日は配信済みのためスキップ"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          elif [ "${hour}" -lt 6 ]; then
+            # 前日分の schedule が日付をまたいで遅れて来たケース。朝の配信に任せる
+            echo "6時前のためスキップ"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Python 3.11 をセットアップ
+        if: steps.gate.outputs.run == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
 
       - name: 依存パッケージをインストール
+        if: steps.gate.outputs.run == 'true'
         run: pip install -r requirements.txt
 
       - name: ニュースボットを実行
+        if: steps.gate.outputs.run == 'true'
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: python news_bot.py
 
       - name: 配信履歴をコミット
+        if: steps.gate.outputs.run == 'true'
         run: |
+          TZ=Asia/Tokyo date +%F > last_delivery.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add sent_history.json
+          git add sent_history.json last_delivery.txt
           if git diff --cached --quiet; then
             echo "履歴に変更なし"
           else
